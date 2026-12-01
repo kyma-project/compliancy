@@ -16,7 +16,7 @@ jobs:
       
     steps:
       - name: Checkout compliancy
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Set release version
         env:
@@ -171,7 +171,7 @@ jobs:
           service_account: ${{ steps.get-release-log-uploader-gcp-service-account.outputs.RELEASE_LOG_UPLOADER_EMAIL }}
   
       - name: Set up Google Cloud SDK
-        uses: google-github-actions/setup-gcloud@v2
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f  # v2
         with:
           project_id: ${{ vars.GCP_KYMA_PROJECT_PROJECT_ID }}
   

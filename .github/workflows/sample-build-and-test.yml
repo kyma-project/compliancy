@@ -46,7 +46,7 @@ jobs:
   notify:
     needs: test
     if: ${{ needs.test.result == 'success' }}
-    uses: kyma-project/compliancy/.github/workflows/notify-release-report.yml@main
+    uses: kyma-project/compliancy/.github/workflows/notify-release-report.yml@16b6996e7cfb9877993696d792692f3ed309d7b2  # main
     secrets: inherit
     permissions:
       id-token: write
