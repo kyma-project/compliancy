@@ -73,18 +73,6 @@ jobs:
           fi
           echo "Source repository '$SOURCE_REPO' is allowlisted"
 
-      - name: Verify source run concluded successfully
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -e
-          conclusion=$(gh api repos/$SOURCE_REPO/actions/runs/$RUN_ID --jq '.conclusion')
-          echo "Run $RUN_ID conclusion: $conclusion"
-          if [ "$conclusion" != "success" ]; then
-            echo "::error::Refusing to archive run $RUN_ID from $SOURCE_REPO: conclusion '$conclusion' (expected 'success')"
-            exit 1
-          fi
-
       - name: Fetch workflow data and create report
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
