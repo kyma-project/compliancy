@@ -1,0 +1,170 @@
+name: Upload Release Report (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "Source repository (owner/repo, e.g. kyma-project/istio)"
+        required: true
+        type: string
+      run_id:
+        description: "Workflow run ID to archive"
+        required: true
+        type: string
+      release_version:
+        description: "Release version (semver, e.g. 1.2.3) — leave empty to omit"
+        required: false
+        type: string
+
+jobs:
+  upload-release-report:
+    runs-on: ubuntu-latest
+    environment: prod
+
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout compliancy
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Validate inputs
+        env:
+          RAW_RELEASE_VERSION: ${{ inputs.release_version }}
+          RAW_RUN_ID: ${{ inputs.run_id }}
+          RAW_REPOSITORY: ${{ inputs.repository }}
+        run: |
+          set -e
+
+          if [[ ! "$RAW_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid run_id — must be a positive integer"
+            exit 1
+          fi
+
+          if [[ ! "$RAW_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]; then
+            echo "::error::Invalid repository — must be owner/repo format"
+            exit 1
+          fi
+
+          if [[ -n "$RAW_RELEASE_VERSION" ]] && \
+             [[ ! "$RAW_RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\+([0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*))?$ ]]; then
+            echo "::error::Invalid release_version — must be strict semver (e.g. 1.2.3 or 1.2.3-alpha.1)"
+            exit 1
+          fi
+
+          echo "SOURCE_REPO=$RAW_REPOSITORY" >> "$GITHUB_ENV"
+          echo "RUN_ID=$RAW_RUN_ID"         >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=$RAW_RELEASE_VERSION" >> "$GITHUB_ENV"
+
+          echo "Repository: $RAW_REPOSITORY"
+          echo "Run ID:     $RAW_RUN_ID"
+          echo "Version:    ${RAW_RELEASE_VERSION:-<not set>}"
+
+      - name: Verify source repository is allowlisted
+        run: |
+          set -e
+          ALLOWLIST=".github/release-report-allowed-owners.txt"
+          OWNER="${SOURCE_REPO%%/*}"
+          if ! grep -vE '^[[:space:]]*(#|$)' "$ALLOWLIST" | grep -qx "$OWNER"; then
+            echo "::error::Source repository '$SOURCE_REPO' is not allowlisted (owner '$OWNER' not in $ALLOWLIST)"
+            exit 1
+          fi
+          echo "Source repository '$SOURCE_REPO' is allowlisted"
+
+      - name: Verify source run concluded successfully
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          conclusion=$(gh api repos/$SOURCE_REPO/actions/runs/$RUN_ID --jq '.conclusion')
+          echo "Run $RUN_ID conclusion: $conclusion"
+          if [ "$conclusion" != "success" ]; then
+            echo "::error::Refusing to archive run $RUN_ID from $SOURCE_REPO: conclusion '$conclusion' (expected 'success')"
+            exit 1
+          fi
+
+      - name: Fetch workflow data and create report
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "Fetching workflow run details for RUN_ID=$RUN_ID from $SOURCE_REPO..."
+          gh api repos/$SOURCE_REPO/actions/runs/$RUN_ID > run_summary.json
+
+          echo "Fetching jobs details..."
+          gh api repos/$SOURCE_REPO/actions/runs/$RUN_ID/jobs > jobs_summary.json
+
+          echo "Fetching logs..."
+          GODEBUG=http2client=0 gh api repos/$SOURCE_REPO/actions/runs/$RUN_ID/logs > logs.zip
+
+          unzip -q logs.zip -d logs/
+          find logs/ -name "*.txt" -type f -exec cat {} \; > run.log
+          rm -rf logs/
+
+          REPO_NAME=$(echo "$SOURCE_REPO" | awk -F'/' '{print $NF}')
+          zip "${REPO_NAME}_${RELEASE_VERSION}.zip" \
+            run_summary.json \
+            jobs_summary.json \
+            run.log
+
+          echo "Report created: ${REPO_NAME}_${RELEASE_VERSION}.zip"
+
+      - name: Get release-log-uploader gcp service account
+        id: get-sa
+        run: |
+          echo "RELEASE_LOG_UPLOADER_EMAIL=${{ vars.RELEASE_LOG_UPLOADER_EMAIL }}" >> $GITHUB_OUTPUT
+
+      - name: Authenticate in GCP
+        id: authenticate_in_gcp
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093  # v3
+        with:
+          project_id: ${{ vars.GCP_KYMA_PROJECT_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GH_COM_KYMA_PROJECT_GCP_WORKLOAD_IDENTITY_FEDERATION_PROVIDER }}
+          token_format: "access_token"
+          request_reason: "${{ github.repository_owner }}/${{ github.repository }}/${{ github.workflow }}/${{ github.run_id }}"
+          service_account: ${{ steps.get-sa.outputs.RELEASE_LOG_UPLOADER_EMAIL }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f  # v2
+        with:
+          project_id: ${{ vars.GCP_KYMA_PROJECT_PROJECT_ID }}
+
+      - name: Upload report to GCS bucket
+        run: |
+          REPO_NAME=$(echo "$SOURCE_REPO" | awk -F'/' '{print $NF}')
+          gsutil cp "${REPO_NAME}_${RELEASE_VERSION}.zip" gs://kyma_release_test_logs/
+          echo "Uploaded: ${REPO_NAME}_${RELEASE_VERSION}.zip"
+
+      - name: Notify Slack on failure
+        if: failure()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.COMPLIANCY_SLACK_WEBHOOK_URL }}
+          RUN_URL: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          payload=$(jq -n \
+            --arg source_repo "$SOURCE_REPO" \
+            --arg release     "$RELEASE_VERSION" \
+            --arg run_id      "$RUN_ID" \
+            --arg run_url     "$RUN_URL" \
+            '{
+              text: "Release Report Workflow Failed",
+              blocks: [
+                {
+                  type: "header",
+                  text: {type: "plain_text", text: "Release Report Failed (manual)"}
+                },
+                {
+                  type: "section",
+                  fields: [
+                    {type: "mrkdwn", text: ("*Repository:*\n" + $source_repo)},
+                    {type: "mrkdwn", text: ("*Release:*\n"    + $release)},
+                    {type: "mrkdwn", text: ("*Source Run:*\n" + $run_id)},
+                    {type: "mrkdwn", text: ("*Workflow:*\n<"  + $run_url + "|View Logs>")}
+                  ]
+                }
+              ]
+            }')
+          curl -X POST "$SLACK_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d "$payload"
